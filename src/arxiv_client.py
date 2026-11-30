@@ -33,10 +33,15 @@ MAX_API_BYTES = 10 * 1024 * 1024
 PAGE_ATTEMPTS = 3
 # Monday morning the API often answers 429. Retrying at the normal 3-second
 # pace keeps the client over the limit, so rate limits wait longer and get
-# more tries. The waits stay well inside the 15-minute Lambda limit.
+# more tries. A caller that passes time_left caps each wait so one more
+# request and the digest still fit before the invocation deadline.
 RATE_LIMIT_ATTEMPTS = 6
 RATE_LIMIT_WAITS = (20, 40, 80, 120, 120)
 RATE_LIMIT_MAX_WAIT = 180
+# urllib timeout for one API call.
+API_TIMEOUT_SECONDS = 60
+# Time left for writing the digest and saving it after the fetch finishes.
+PUBLISH_AFTER_FETCH_SECONDS = 180
 ALLOWED_PDF_HOSTS = {"arxiv.org", "export.arxiv.org", "www.arxiv.org"}
 _VERSION = re.compile(r"v\d+$")
 # New-style ids such as 2510.12345 and old-style ids such as hep-th/9901001,
@@ -123,13 +128,20 @@ def fetch_recent_papers(
     sleep=time.sleep,
     opener=None,
     should_stop=None,
+    time_left=None,
 ) -> list[Paper]:
     """Return papers whose first version was submitted in the `days` before `until`.
 
     The API is queried by submittedDate, then filtered on the Atom `published`
     field so a revision of an older paper is not treated as new. Raises
-    RuntimeError when no page could be read. Once `should_stop()` is true,
-    paging stops and the papers read so far are returned.
+    RuntimeError when the first page could not be read, including when
+    `should_stop()` is already true or `time_left()` runs out. Once
+    `should_stop()` is true, later pages are skipped and the papers read so
+    far are returned. The first page is still waited out: with no papers there
+    is no digest to protect, and a Monday rate limit lasts longer than the
+    time reserved for later stages. Each wait is shortened so `time_left()`,
+    when the caller passes it, still covers one more request and writing the
+    digest.
     """
     categories = [category for category in categories if _CATEGORY.fullmatch(category)]
     if not categories:
@@ -150,7 +162,13 @@ def fetch_recent_papers(
         failures = 0
         rate_limits = 0
         while failures < PAGE_ATTEMPTS and rate_limits < RATE_LIMIT_ATTEMPTS:
-            if stop():
+            # Later pages give up when time is short. The first page does not:
+            # stopping there returns no papers and fails the whole week.
+            if start_index > 0 and stop():
+                break
+            # Another try has to leave time for the request itself and for
+            # publishing. The first try of the first page always runs.
+            if requests and not _another_try_fits(time_left, pause_seconds):
                 break
             if requests:
                 sleep(pause_seconds)
@@ -176,7 +194,15 @@ def fetch_recent_papers(
                 page = None
                 if rate_limits >= RATE_LIMIT_ATTEMPTS:
                     break
-                sleep(_rate_limit_wait(exc.retry_after, rate_limits, pause_seconds))
+                wait = _wait_that_fits(
+                    _rate_limit_wait(exc.retry_after, rate_limits, pause_seconds),
+                    time_left,
+                    pause_seconds,
+                )
+                # Sleeping the full Retry-After would run past the deadline.
+                if wait is None:
+                    break
+                sleep(wait)
                 continue
             except RuntimeError as exc:
                 failures += 1
@@ -191,12 +217,14 @@ def fetch_recent_papers(
             logger.warning("arXiv returned an empty page at %s (attempt %s)", start_index, failures)
             page = None
         if page is None:
-            if stop():
-                logger.warning("stopped reading arXiv at %s results to leave time for the digest", start_index)
-                break
+            # A missing first page fails the week. Checking the time budget
+            # first would hide a rate limit behind "stopped to leave time".
             if start_index == 0:
                 tries = failures + rate_limits
                 raise RuntimeError(f"arXiv returned no results after {tries} attempts: {problem}")
+            if stop():
+                logger.warning("stopped reading arXiv at %s results to leave time for the digest", start_index)
+                break
             logger.warning("arXiv paging stopped early at %s of %s results", start_index, total)
             break
         for paper in page.papers:
@@ -291,6 +319,33 @@ def _rate_limit_wait(retry_after: float | None, rate_limits: int, pause_seconds:
     return min(max(wait, pause_seconds), RATE_LIMIT_MAX_WAIT)
 
 
+def _attempt_budget(pause_seconds: float) -> float:
+    """Seconds a further API try needs, including time to publish afterwards."""
+    return pause_seconds + API_TIMEOUT_SECONDS + PUBLISH_AFTER_FETCH_SECONDS
+
+
+def _another_try_fits(time_left, pause_seconds: float) -> bool:
+    """Whether another request can finish and still leave time to publish."""
+    if time_left is None:
+        return True
+    return time_left() >= _attempt_budget(pause_seconds)
+
+
+def _wait_that_fits(wait: float, time_left, pause_seconds: float) -> float | None:
+    """Shorten a rate-limit wait so one more request and the digest still fit.
+
+    Returns None when even the normal pause would leave too little time.
+    `time_left` returns the seconds left in this invocation, or is None when
+    the caller has no deadline.
+    """
+    if time_left is None:
+        return wait
+    room = time_left() - _attempt_budget(pause_seconds)
+    if room < pause_seconds:
+        return None
+    return min(wait, room)
+
+
 class _ArxivRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse redirects that leave arXiv."""
 
@@ -362,7 +417,7 @@ def _fetch_page(categories, start, end, start_index, page_size, contact_email, o
         headers={"User-Agent": user_agent(contact_email)},
     )
     try:
-        with opener(request, timeout=60) as response:
+        with opener(request, timeout=API_TIMEOUT_SECONDS) as response:
             payload = response.read(MAX_API_BYTES + 1)
     except urllib.error.HTTPError as exc:
         # HTTPError is a URLError, so it has to be handled before that case.

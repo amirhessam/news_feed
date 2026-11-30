@@ -222,6 +222,7 @@ def run_digest(
             pause_seconds=config.pdf_delay_seconds,
             max_papers=config.max_papers,
             should_stop=lambda: seconds_left() < FETCH_MIN_SECONDS,
+            time_left=seconds_left,
         )
         # A normal week has thousands of papers, so none means arXiv failed.
         # Raising lets Lambda retry.
