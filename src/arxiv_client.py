@@ -42,6 +42,9 @@ RATE_LIMIT_MAX_WAIT = 180
 API_TIMEOUT_SECONDS = 60
 # Time left for writing the digest and saving it after the fetch finishes.
 PUBLISH_AFTER_FETCH_SECONDS = 180
+# Slack so a capped wait still clears the next admission check. Sleep can
+# run slightly long, and the loop itself takes time between the two checks.
+SCHEDULING_MARGIN_SECONDS = 5
 ALLOWED_PDF_HOSTS = {"arxiv.org", "export.arxiv.org", "www.arxiv.org"}
 _VERSION = re.compile(r"v\d+$")
 # New-style ids such as 2510.12345 and old-style ids such as hep-th/9901001,
@@ -334,13 +337,16 @@ def _another_try_fits(time_left, pause_seconds: float) -> bool:
 def _wait_that_fits(wait: float, time_left, pause_seconds: float) -> float | None:
     """Shorten a rate-limit wait so one more request and the digest still fit.
 
-    Returns None when even the normal pause would leave too little time.
-    `time_left` returns the seconds left in this invocation, or is None when
-    the caller has no deadline.
+    The capped wait stops short of the admission budget by
+    SCHEDULING_MARGIN_SECONDS. Landing exactly on that budget lets sleep
+    overshoot, the next check fails, and the retry never runs. Returns None
+    when even the normal pause would leave too little time. `time_left`
+    returns the seconds left in this invocation, or is None when the caller
+    has no deadline.
     """
     if time_left is None:
         return wait
-    room = time_left() - _attempt_budget(pause_seconds)
+    room = time_left() - _attempt_budget(pause_seconds) - SCHEDULING_MARGIN_SECONDS
     if room < pause_seconds:
         return None
     return min(wait, room)

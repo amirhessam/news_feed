@@ -232,6 +232,27 @@ def test_a_rate_limit_that_never_clears_raises_even_when_time_is_short():
     assert len(requested) == 6
 
 
+def test_a_capped_wait_still_leaves_time_for_the_next_request():
+    good = _atom([_entry("2510.20001v1", "2026-10-27T00:00:00Z", "Recent")], total=1)
+    requested = []
+    remaining = [300.0]
+
+    def sleep(seconds):
+        # Timer slack. Without a margin above the admission budget, this
+        # overshoot makes the following request look like it no longer fits.
+        remaining[0] -= seconds + 1
+
+    def opener(request, timeout=60):
+        requested.append(request)
+        if len(requested) == 1:
+            raise _too_many_requests("180")
+        return Response(good)
+
+    papers = _fetch(opener, sleep=sleep, pause_seconds=3, time_left=lambda: remaining[0])
+    assert [paper.title for paper in papers] == ["Recent"]
+    assert len(requested) == 2
+
+
 def test_a_long_retry_after_is_not_slept_when_publishing_would_miss_the_deadline():
     requested = []
     sleeps = []
