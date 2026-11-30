@@ -11,9 +11,11 @@ from pathlib import Path
 import pytest
 
 from arxiv_client import (
+    API_TIMEOUT_SECONDS,
     MAX_API_BYTES,
     MAX_PDF_BYTES,
     PAGE_ATTEMPTS,
+    PUBLISH_AFTER_FETCH_SECONDS,
     _ArxivRedirect,
     base_id,
     download_pdf,
@@ -219,6 +221,75 @@ def test_repeated_rate_limits_fail_the_week():
     assert len(requested) == 6
 
 
+def test_a_rate_limit_that_never_clears_raises_even_when_time_is_short():
+    requested = []
+    with pytest.raises(RuntimeError, match="429"):
+        _fetch(
+            _paged({0: [_too_many_requests()]}, requested),
+            pause_seconds=0,
+            should_stop=lambda: True,
+        )
+    assert len(requested) == 6
+
+
+def test_a_capped_wait_still_leaves_time_for_the_next_request():
+    good = _atom([_entry("2510.20001v1", "2026-10-27T00:00:00Z", "Recent")], total=1)
+    requested = []
+    remaining = [300.0]
+
+    def sleep(seconds):
+        # Timer slack. Without a margin above the admission budget, this
+        # overshoot makes the following request look like it no longer fits.
+        remaining[0] -= seconds + 1
+
+    def opener(request, timeout=60):
+        requested.append(request)
+        if len(requested) == 1:
+            raise _too_many_requests("180")
+        return Response(good)
+
+    papers = _fetch(opener, sleep=sleep, pause_seconds=3, time_left=lambda: remaining[0])
+    assert [paper.title for paper in papers] == ["Recent"]
+    assert len(requested) == 2
+
+
+def test_a_long_retry_after_is_not_slept_when_publishing_would_miss_the_deadline():
+    requested = []
+    sleeps = []
+    with pytest.raises(RuntimeError, match="429"):
+        _fetch(
+            _paged({0: [_too_many_requests("180")]}, requested),
+            sleeps,
+            pause_seconds=3,
+            time_left=lambda: 200.0,
+        )
+    assert len(requested) == 1
+    assert sleeps == []
+
+
+def test_repeated_long_retry_after_values_stop_while_time_remains():
+    requested = []
+    sleeps = []
+    remaining = [900.0]
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        remaining[0] -= seconds
+
+    def opener(request, timeout=60):
+        # A request that uses the whole API timeout, then another 429.
+        requested.append(request)
+        remaining[0] -= API_TIMEOUT_SECONDS
+        raise _too_many_requests("180")
+
+    with pytest.raises(RuntimeError, match="429"):
+        _fetch(opener, sleep=sleep, pause_seconds=3, time_left=lambda: remaining[0])
+    assert remaining[0] >= PUBLISH_AFTER_FETCH_SECONDS
+    assert len(requested) < 6
+    assert max(sleeps) <= 180
+    assert any(seconds < 180 for seconds in sleeps)
+
+
 def test_a_week_with_no_readable_page_raises_instead_of_returning_nothing():
     requested = []
     with pytest.raises(RuntimeError, match="no results"):
@@ -278,10 +349,21 @@ def test_hitting_the_cap_logs_a_warning(caplog):
 def test_should_stop_ends_paging_with_what_was_read():
     first = _atom([_entry("2510.20001v1", "2026-10-27T00:00:00Z", "One")] * 3, total=9)
     requested = []
-    calls = iter([False, True])
-    papers = _fetch(_paged({0: [first]}, requested), should_stop=lambda: next(calls, True))
+    papers = _fetch(_paged({0: [first]}, requested), should_stop=lambda: True)
     assert [paper.title for paper in papers] == ["One"]
     assert len(requested) == 1
+
+
+def test_a_rate_limit_on_the_first_page_is_waited_out_when_time_is_short():
+    good = _atom([_entry("2510.20001v1", "2026-10-27T00:00:00Z", "Recent")], total=1)
+    requested = []
+    papers = _fetch(
+        _paged({0: [_too_many_requests(), good]}, requested),
+        pause_seconds=0,
+        should_stop=lambda: True,
+    )
+    assert [paper.title for paper in papers] == ["Recent"]
+    assert len(requested) == 2
 
 
 def test_fetch_api_failure_raises_runtime_error():

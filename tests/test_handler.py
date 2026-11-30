@@ -244,6 +244,7 @@ def test_a_short_time_budget_publishes_from_abstracts(monkeypatch):
     result, bedrock, _comprehend, sleeps, fetched, downloads = _run(s3, papers, time_left=time_left)
     assert result["status"] == "published"
     assert fetched[0][1]["should_stop"]()
+    assert fetched[0][1]["time_left"]() == 200.0
     assert downloads == []
     assert sleeps == []
     assert [call["system"][0]["text"].split()[1] for call in bedrock.calls] == ["summarize"] * 3 + ["write"]
